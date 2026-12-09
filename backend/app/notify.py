@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import os
+import time
 
 import httpx
 
@@ -27,9 +28,18 @@ def telegram_api(method: str, payload: dict) -> dict:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set")
-    res = httpx.post(f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=20)
-    res.raise_for_status()
-    return res.json()
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    # Retry only connection setup failures, before Telegram could receive the POST.
+    for attempt in range(3):
+        try:
+            res = httpx.post(url, json=payload, timeout=20)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+        else:
+            res.raise_for_status()
+            return res.json()
 
 
 def send_telegram(chat_id: str, html: str, quiet: bool = False) -> None:
@@ -44,6 +54,22 @@ def send_telegram(chat_id: str, html: str, quiet: bool = False) -> None:
     })
 
 
+def _send_ntfy(topic: str, title: str, message: str, click_url: str, quiet: bool) -> None:
+    headers = {"Title": title, "Tags": "airplane,moneybag"}  # header values must stay ASCII
+    if not title.isascii():  # RFC 2047 encoded-word, which ntfy decodes
+        headers["Title"] = "=?UTF-8?B?" + base64.b64encode(title.encode("utf-8")).decode("ascii") + "?="
+    if quiet:
+        headers["Priority"] = "low"
+    if click_url and click_url.isascii():  # booking URLs are normally percent-encoded
+        headers["Click"] = click_url
+    httpx.post(
+        f"https://ntfy.sh/{topic}",
+        content=message.encode("utf-8"),
+        headers=headers,
+        timeout=20,
+    ).raise_for_status()
+
+
 def send_notification(title: str, message: str, click_url: str = "",
                       html: str | None = None, quiet: bool = False) -> list[str]:
     """Send to every configured channel. Returns the channels that succeeded.
@@ -53,22 +79,15 @@ def send_notification(title: str, message: str, click_url: str = "",
     `quiet` sends at low priority / silently: a digest with nothing new."""
     sent: list[str] = []
 
+    last_error: Exception | None = None
     topic = os.environ.get("NTFY_TOPIC")
     if topic:
-        headers = {"Title": title, "Tags": "airplane,moneybag"}  # header values must stay ASCII
-        if not title.isascii():  # RFC 2047 encoded-word, which ntfy decodes
-            headers["Title"] = "=?UTF-8?B?" + base64.b64encode(title.encode("utf-8")).decode("ascii") + "?="
-        if quiet:
-            headers["Priority"] = "low"
-        if click_url and click_url.isascii():  # booking URLs are normally percent-encoded
-            headers["Click"] = click_url
-        httpx.post(
-            f"https://ntfy.sh/{topic}",
-            content=message.encode("utf-8"),
-            headers=headers,
-            timeout=20,
-        ).raise_for_status()
-        sent.append("ntfy")
+        try:
+            _send_ntfy(topic, title, message, click_url, quiet)
+        except httpx.HTTPError as exc:
+            last_error = exc
+        else:
+            sent.append("ntfy")
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     recipients = chat_ids()
@@ -76,7 +95,6 @@ def send_notification(title: str, message: str, click_url: str = "",
         if html is None:
             text = f"✈️ {title}\n{message}" + (f"\n{click_url}" if click_url else "")
         delivered = 0
-        last_error: Exception | None = None
         for chat_id in recipients:
             # One blocked/invalid chat must not stop delivery to the others.
             try:
@@ -89,7 +107,7 @@ def send_notification(title: str, message: str, click_url: str = "",
                 last_error = exc
         if delivered:
             sent.append("telegram")
-        elif last_error is not None:
-            raise last_error
+    if not sent and last_error is not None:
+        raise last_error
 
     return sent
