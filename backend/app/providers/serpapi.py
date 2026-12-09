@@ -446,13 +446,16 @@ WEEKEND, ONE_WEEK, TWO_WEEKS = 1, 2, 3  # travel_duration
 CITY_KGMIDS = {
     "LON": "/m/04jpl", "PAR": "/m/05qtj", "NYC": "/m/02_286", "MIL": "/m/0947l",
     "ROM": "/m/06c62", "TYO": "/m/07dfk", "CHI": "/m/01_d4", "MOW": "/m/04swd", "STO": "/m/06mxs",
+    "WAW,WMI": "/m/081m_",
 }
 
 
 def explore_place(label: str, airports: str) -> str:
     """Explore's departure_id/arrival_id for a place: the city kgmid of a known
     metro, else its airport code (or comma list)."""
-    return CITY_KGMIDS.get(label, airports)
+    # Autocomplete can store Warsaw as [WAW/WMI] with WAW as the route label.
+    # Match the airport group so a pick of WAW alone stays airport-specific.
+    return CITY_KGMIDS.get(",".join(sorted(airports.split(","))), CITY_KGMIDS.get(label, airports))
 
 
 def explore_request_params(origin: str, destination: str, params: SearchParams, month: int,
