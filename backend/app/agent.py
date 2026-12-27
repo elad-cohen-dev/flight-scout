@@ -121,6 +121,32 @@ def model_for(purpose: str = "research", provider: str | None = None) -> str:
     return os.environ.get("FLIGHT_SCOUT_MODEL") or DEFAULT_MODELS[provider]
 
 
+def _quota_exhausted(body, message: str = "") -> bool:
+    """OpenAI reports quota errors as either a JSON error object or a stream message."""
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    if isinstance(body, dict):
+        if body.get("code") in ("project_spend_limit_exceeded", "insufficient_quota"):
+            return True
+        if body.get("type") == "insufficient_quota":
+            return True
+        message = body.get("message") or message
+    return "reached its configured enforced spend limit" in str(message).lower()
+
+
+def _skip_quota_retry(response) -> None:
+    """Tell the OpenAI SDK to keep transient retries but stop on a hard quota limit."""
+    if response.status_code != 429:
+        return
+    response.read()
+    try:
+        body = response.json()
+    except ValueError:
+        return
+    if _quota_exhausted(body):
+        response.headers["x-should-retry"] = "false"
+
+
 def _make_llm(flexible: bool = False, purpose: str = "research"):
     """Return (chat model, web tool dicts) for the active provider and pass."""
     provider = _provider()
@@ -133,8 +159,10 @@ def _make_llm(flexible: bool = False, purpose: str = "research"):
     # Built-in web search requires OpenAI's Responses API; its stream reports
     # usage in the final response.completed event.
     from langchain_openai import ChatOpenAI
+    from openai import DefaultHttpxClient
 
-    return (ChatOpenAI(model=model, use_responses_api=True, stream_usage=True),
+    client = DefaultHttpxClient(event_hooks={"response": [_skip_quota_retry]})
+    return (ChatOpenAI(model=model, use_responses_api=True, stream_usage=True, http_client=client),
             _web_tools(provider, flexible))
 
 
@@ -653,7 +681,10 @@ def research(state: AgentState, *, on_event: OnEvent | None = None) -> dict:
                     on_usage=lambda m: llm_usage.record(provider, model, m))
             except SearchCancelled:
                 raise  # a cancel must never trigger the non-streaming fallback
-            except Exception:
+            except Exception as exc:
+                # A stream can report quota exhaustion inside an HTTP 200 response.
+                if provider == "openai" and _quota_exhausted(getattr(exc, "body", None), str(exc)):
+                    raise
                 logger.exception("streaming research failed, falling back to invoke")
                 streaming = False
             else:

@@ -371,3 +371,59 @@ def test_digest_carries_the_budget_warning(temp_db):
     assert plain.endswith("⚠️ Over budget <soon>") and "Over budget &lt;soon&gt;" in rich
     _, plain, _ = alerts.format_digest([alerts.WatchResult(watch=w)], NOW)
     assert "⚠️" not in plain
+
+
+def test_warsaw_watch_empty_explore_samples_one_round_trip(temp_db, web, monkeypatch):
+    monkeypatch.setenv("SERPAPI_API_KEY", "k")
+    calls = []
+
+    def fake(url, params, headers=None, *, provider):
+        calls.append(params)
+        if params["engine"] == "google_travel_explore":
+            return {"error": 'Empty results for departure_id: "TLV" and arrival_id: "/m/081m_".'}
+        return {"best_flights": [{"price": 220, "flights": [{
+            "airline": "Test Air", "departure_airport": {"id": "TLV", "time": params["outbound_date"] + " 08:00"},
+            "arrival_airport": {"id": "WAW", "time": params["outbound_date"] + " 12:00"},
+        }]}]}
+
+    monkeypatch.setattr(base, "http_get_json", fake)
+    watch = london_watch(destination="Warsaw [WAW/WMI]", dates_hint="4 days in January")
+    now = datetime(2026, 12, 27, tzinfo=timezone.utc)
+    out = engine.find_for_watch(watch, watcher.watch_params(watch), [], now=now)
+    assert [p["engine"] for p in calls] == ["google_travel_explore", "google_flights"]
+    assert calls[0]["arrival_id"] == "/m/081m_"
+    assert calls[1]["arrival_id"] == "WAW,WMI"
+    dep = date.fromisoformat(calls[1]["outbound_date"])
+    back = date.fromisoformat(calls[1]["return_date"])
+    assert date(2027, 1, 1) <= dep < back <= date(2027, 1, 31)
+    assert (back - dep).days == 3
+    assert out.meta.live_searches == 2 and out.meta.sources == ["google_flights"]
+    assert out.deals[0].price == 220 and not web
+
+
+def test_empty_watch_uses_web_once_after_google(http, web, monkeypatch):
+    def empty(url, params, headers=None, *, provider):
+        http.append((params["engine"], params))
+        return {}
+
+    monkeypatch.setattr(base, "http_get_json", empty)
+    watch = london_watch(dates_hint="November")
+    out = engine.find_for_watch(watch, watcher.watch_params(watch), [], now=NOW)
+    assert http.engines() == ["google_travel_explore", "google_flights"]
+    assert out.meta.live_searches == 2 and web == ["London"]
+
+
+def test_watch_sample_respects_dates_and_budget(http, web, monkeypatch):
+    params = SearchParams(nights_min=4, nights_max=4)
+    plan = engine.plan_dates("November", params, TODAY)
+    pair = engine._watch_sample(plan, "November", params, TODAY)
+    assert pair != engine._watch_sample(plan, "November", params, TODAY + timedelta(days=1))
+    assert date.fromisoformat(pair[1]) - date.fromisoformat(pair[0]) == timedelta(days=4)
+    assert engine._watch_sample(plan, "November", SearchParams(trip_type="one_way"), TODAY)[1] == ""
+    monkeypatch.setenv("SERPAPI_MONTHLY_BUDGET", "1")
+    http.explore.clear()
+    watch = london_watch(dates_hint="November")
+    skipped = engine.find_for_watch(watch, watcher.watch_params(watch), [], now=NOW)
+    assert skipped.meta.skipped and not http and not web
+    engine.find_for_watch(watch, watcher.watch_params(watch), [], now=NOW, force=True)
+    assert http.engines() == ["google_travel_explore"] and web == ["London"]

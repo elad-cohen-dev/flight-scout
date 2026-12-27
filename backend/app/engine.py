@@ -575,6 +575,15 @@ def _sources(deals: list[FlightDeal], meta: SearchMeta) -> list[str]:
     return [s for s in SOURCE_ORDER if s in seen]
 
 
+def _web_fallback(origin, destination, dates_hint, params, on_event, meta):
+    if not llm_configured():
+        meta.messages.append("No fares found from the fare APIs, and no LLM key is set for a web search.")
+        return []
+    _emitter(on_event)("No fare-API results for this search — searching the live web…")
+    meta.sources = ["web"]
+    return _web_agent(origin, destination, dates_hint, params, on_event, meta)
+
+
 def search(origin: str, destination: str, dates_hint: str, params: SearchParams, on_event=None,
            *, live_limit: int = CONFIRM_LIVE, today: date | None = None) -> SearchOutcome:
     """Find deals for a request; see the module docstring for the routing."""
@@ -639,12 +648,7 @@ def search(origin: str, destination: str, dates_hint: str, params: SearchParams,
     deals = [x for x in deals if _fits_holiday(x, plan)]
 
     if not deals:
-        if llm_configured():
-            emit("No fare-API results for this search — searching the live web…")
-            deals = _web_agent(origin, destination, dates_hint, params, on_event, meta)
-            meta.sources = ["web"]
-        else:
-            meta.messages.append("No fares found from the fare APIs, and no LLM key is set for a web search.")
+        deals = _web_fallback(origin, destination, dates_hint, params, on_event, meta)
     meta.sources = _sources(deals, meta)
     meta.advice = best_advice(deals, params, meta, today, origin, destination)
     emit(f"Found {len(deals)} deals.")
@@ -835,6 +839,40 @@ def _watch_via_cache(watch, params, prior_rows, o, d, plan, on_event, now, credi
     return outcome
 
 
+def _watch_sample(plan: DatePlan, hint: str, params: SearchParams, today: date) -> tuple[str, str] | None:
+    """Spend the watch's single confirmation on a rotating date when Explore has no lead."""
+    if params.holiday:
+        return plan.fallback
+    nights = 0
+    weekend = re.search(r"\bweekends?\b", hint, re.I)
+    if params.trip_type == "round_trip":
+        duration = re.search(r"\b(\d{1,2})\s*(days?|nights?)\b", hint, re.I)
+        nights = 2 if weekend else 7
+        if duration:
+            nights = int(duration[1]) - int(duration[2].lower().startswith("day"))
+        lo = params.nights_min if params.nights_min is not None else 0
+        hi = params.nights_max if params.nights_max is not None else 60
+        if lo > hi:
+            return None
+        nights = min(max(nights, lo), hi)
+
+    # A named month should contain the whole trip. Structured bounds constrain departure only.
+    end = plan.end
+    if not params.depart_to and _month_bounds(hint, today) and end > plan.start:
+        end -= timedelta(days=nights)
+    start = plan.start
+    step = 1
+    if weekend:
+        start += timedelta(days=(4 - start.weekday()) % 7)  # Friday
+        step = 7
+    if start > end:
+        return None
+    choices = (end - start).days // step + 1
+    depart = start + timedelta(days=step * (today.toordinal() % choices))
+    back = depart + timedelta(days=nights)
+    return depart.isoformat(), back.isoformat() if params.trip_type == "round_trip" else ""
+
+
 def _watch_via_explore(watch, params, prior_rows, o, d, plan, on_event, now, credit_plan=None) -> SearchOutcome:
     """Explore is the pre-screen: its best price decides whether the cheapest
     pair is confirmed on Google Flights (verified deals + price insights)."""
@@ -844,8 +882,14 @@ def _watch_via_explore(watch, params, prior_rows, o, d, plan, on_event, now, cre
     explored, pairs, _ = _explore_dates(o, d, watch.dates_hint, plan, params, emit, meta, today)
     live, reason = _decide(watch, _best_in(explored, watch.currency, params), prior_rows, now, "Google Explore",
                            credit_plan, plan_cadence=False)
-    if not pairs:
-        live = False
+    if live and not pairs:
+        sample = _watch_sample(plan, watch.dates_hint, params, today)
+        if sample:
+            pairs = [sample]
+            reason += f"; sampling {sample[0]}" + (f" to {sample[1]}" if sample[1] else "")
+            meta.messages.append(f"Google Explore found no dates. Checked one departure on {sample[0]}.")
+        else:
+            live = False
     emit(("Live check: " if live else "Google Explore prices only: ") + reason)
 
     deals: list[FlightDeal] = []
@@ -857,14 +901,9 @@ def _watch_via_explore(watch, params, prior_rows, o, d, plan, on_event, now, cre
     elif explored:
         deals = explored
     if not deals:
-        # Explore found nothing usable (or the budget ran out): the plain search,
-        # whose Explore calls are now cached (free), ends at the web agent.
-        outcome = search(watch.origin, watch.destination, watch.dates_hint, params, on_event,
-                         live_limit=WATCH_CONFIRM_LIVE, today=today)
-        outcome.meta.messages = meta.messages + outcome.meta.messages
-        outcome.meta.live_searches += meta.live_searches
-        outcome.meta.decision = "explore: " + reason
-        return outcome
+        # The fare APIs have already run. Re-entering search would repeat Explore.
+        deals = _web_fallback(watch.origin, watch.destination, watch.dates_hint, params, on_event, meta)
+        live = False
     meta.sources = _sources(deals, meta)
     meta.decision = ("live: " if live else "explore: ") + reason
     emit(f"Found {len(deals)} deals.")
