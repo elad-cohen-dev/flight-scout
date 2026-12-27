@@ -53,7 +53,7 @@ MAX_HISTORY_POINTS = 90  # price_insights.price_history: ~daily points; watch st
 
 TRAVEL_CLASS = {"economy": "1", "premium_economy": "2", "business": "3", "first": "4"}
 # SerpApi `stops`: 0 any, 1 nonstop, 2 one stop or fewer, 3 two stops or fewer.
-_NO_RESULTS = re.compile(r"hasn'?t returned any results|no results", re.IGNORECASE)
+_NO_RESULTS = re.compile(r"hasn'?t returned any results|no results|^empty results for departure_id:", re.IGNORECASE)
 _BAG_WORDS = re.compile(r"\b(bag|bags|baggage|carry-on|carry on|checked)\b", re.IGNORECASE)
 
 

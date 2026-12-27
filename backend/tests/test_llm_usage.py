@@ -362,3 +362,40 @@ def test_no_budget_means_no_db_reads(monkeypatch):
     assert llm_usage.check_budget() == ("ok", "")
     monkeypatch.setenv("FLIGHT_SCOUT_AI_BUDGET_USD", "lots")
     assert llm_usage.budget_usd() is None
+
+
+def test_spend_limit_stream_does_not_retry_as_invoke(temp_db, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    research = FakeLLM()
+
+    def exhausted(messages):
+        raise RuntimeError("Your project has reached its configured enforced spend limit.")
+
+    monkeypatch.setattr(research, "stream", exhausted)
+    monkeypatch.setattr(research, "invoke", lambda messages: pytest.fail("quota errors must not retry"))
+    _use_fakes(monkeypatch, research, FakeLLM())
+    with pytest.raises(RuntimeError, match="enforced spend limit"):
+        agent.find_deals("TLV", "ATH", "November", on_event=lambda event: None)
+
+
+def test_openai_quota_429_stops_sdk_retries(monkeypatch):
+    import httpx
+    import openai
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    calls = []
+
+    def limited(request):
+        calls.append(request)
+        return httpx.Response(429, json={"error": {"code": "project_spend_limit_exceeded",
+                                                    "message": "Limit reached"}})
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", lambda **kw: httpx.Client(
+        transport=httpx.MockTransport(limited), **kw))
+    llm, _ = agent._make_llm()
+    with pytest.raises(openai.RateLimitError):
+        llm.invoke("test")
+    assert len(calls) == 1
+    transient = httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}})
+    agent._skip_quota_retry(transient)
+    assert "x-should-retry" not in transient.headers
